@@ -1,20 +1,26 @@
 """투미 마이콜용 카카오 검색 MCP 서버.
 
-도구 2개를 Streamable HTTP로 제공합니다.
+도구 3개를 Streamable HTTP로 제공합니다.
 - search_place: 카카오 로컬 키워드 장소 검색 (장소명·주소·카카오맵 링크·길찾기 링크)
 - search_web: 다음 웹 문서 검색 (제목·요약·주소·작성일)
+- calendar_apply: 시연용 구글 캘린더에 일정 등록·변경·취소 (서비스 계정, 시크릿 GOOGLE_SA_KEY)
 
-요청은 고정 주소 dapi.kakao.com 으로만 보냅니다. REST API 키는 환경 변수
+요청은 고정 주소 dapi.kakao.com(검색)과 googleapis.com(캘린더)으로만 보냅니다. REST API 키는 환경 변수
 KAKAO_REST_API_KEY(시크릿)로만 받고, 결과·로그에 출력하지 않습니다.
 오류가 나도 예외를 던지지 않고 "검색 실패: ..." 텍스트를 돌려줘 에이전트가 멈추지 않게 합니다.
 """
 
+import hashlib
 import html
+import json
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import httpx
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2 import service_account
 from mcp.server.fastmcp import FastMCP
 
 KAKAO_BASE = "https://dapi.kakao.com"
@@ -23,7 +29,7 @@ PORT = int(os.environ.get("MCP_PORT", "8000"))
 
 mcp = FastMCP(
     "kakao-search",
-    instructions="카카오 로컬 장소 검색과 다음 웹 검색 도구입니다. 결과에 없는 내용은 지어내지 마세요.",
+    instructions="카카오 로컬 장소 검색, 다음 웹 검색, 시연 캘린더 반영 도구입니다. 결과에 없는 내용은 지어내지 마세요.",
     host="0.0.0.0",
     port=PORT,
     stateless_http=True,
@@ -119,6 +125,165 @@ def search_web(query: str, size: int = 5) -> str:
         body = _clean(d.get("contents", ""))[:200]
         lines.append(f"{i}. {date} | {title} | {body} | {d.get('url', '')}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 구글 캘린더
+# 시연용 공개 캘린더 하나에만 씁니다. 서비스 계정 키(JSON)는 시크릿 GOOGLE_SA_KEY,
+# 캘린더 ID는 환경 변수 GOOGLE_CALENDAR_ID 로만 받습니다.
+# 요청 주소는 googleapis.com(인증·캘린더) 고정입니다.
+GCAL_BASE = "https://www.googleapis.com/calendar/v3"
+KST = timezone(timedelta(hours=9))
+_creds = None
+
+
+def _gcal_token() -> str | None:
+    global _creds
+    raw = os.environ.get("GOOGLE_SA_KEY", "").strip()
+    if not raw:
+        return None
+    if _creds is None:
+        info = json.loads(raw)
+        _creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/calendar.events"]
+        )
+    if not _creds.valid:
+        _creds.refresh(GoogleAuthRequest())
+    return _creds.token
+
+
+def _cal_id() -> str:
+    return os.environ.get("GOOGLE_CALENDAR_ID", "").strip()
+
+
+def _public_url() -> str:
+    cid = _cal_id()
+    return f"https://calendar.google.com/calendar/embed?src={quote(cid)}&ctz=Asia%2FSeoul" if cid else ""
+
+
+def _parse_time(s: str) -> datetime | None:
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.astimezone(KST).replace(second=0, microsecond=0)
+
+
+def _event_id(start: datetime) -> str:
+    # 같은 시작 시각이면 같은 ID → 여러 번 실행해도 일정이 하나만 남습니다.
+    key = start.strftime("%Y%m%dT%H%M")
+    return "tmc" + hashlib.sha1(key.encode()).hexdigest()[:26]
+
+
+def _gcal(method: str, path: str, token: str, **kw) -> httpx.Response:
+    return httpx.request(
+        method, GCAL_BASE + path,
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=TIMEOUT, **kw,
+    )
+
+
+def _fmt(dt: datetime) -> str:
+    wd = "월화수목금토일"[dt.weekday()]
+    return f"{dt.month}/{dt.day}({wd}) {dt:%H:%M}"
+
+
+def _upsert(token: str, title: str, start: datetime, end: datetime, location: str, memo: str) -> str:
+    cid = quote(_cal_id(), safe="")
+    eid = _event_id(start)
+    body = {
+        "id": eid,
+        "summary": title or "통화 일정",
+        "location": location or "",
+        "description": (memo or "") + "\n\n(투미 마이콜이 통화 대화록에서 등록한 시연 일정)",
+        "start": {"dateTime": start.isoformat(), "timeZone": "Asia/Seoul"},
+        "end": {"dateTime": end.isoformat(), "timeZone": "Asia/Seoul"},
+        "status": "confirmed",
+    }
+    r = _gcal("POST", f"/calendars/{cid}/events", token, json=body)
+    if r.status_code == 409:  # 이미 있는 ID → 내용 갱신
+        r = _gcal("PUT", f"/calendars/{cid}/events/{eid}", token, json=body)
+    if r.status_code not in (200, 201):
+        return f"등록 실패(응답 코드 {r.status_code})"
+    return f"등록: {title} · {_fmt(start)}~{end:%H:%M}"
+
+
+def _delete_at(token: str, start: datetime) -> int:
+    """해당 시작 시각의 일정을 지웁니다. 지운 개수를 돌려줍니다."""
+    cid = quote(_cal_id(), safe="")
+    n = 0
+    r = _gcal("DELETE", f"/calendars/{cid}/events/{_event_id(start)}", token)
+    if r.status_code in (200, 204):
+        n += 1
+    # 다른 방법으로 들어간 같은 시각 일정도 정리
+    r = _gcal("GET", f"/calendars/{cid}/events", token, params={
+        "timeMin": (start - timedelta(minutes=1)).isoformat(),
+        "timeMax": (start + timedelta(minutes=1)).isoformat(),
+        "singleEvents": "true",
+    })
+    if r.status_code == 200:
+        for ev in r.json().get("items", []):
+            st = _parse_time((ev.get("start") or {}).get("dateTime", ""))
+            if st == start:
+                d = _gcal("DELETE", f"/calendars/{cid}/events/{ev['id']}", token)
+                if d.status_code in (200, 204):
+                    n += 1
+    return n
+
+
+@mcp.tool()
+def calendar_apply(
+    action: str,
+    title: str = "",
+    start_time: str = "",
+    end_time: str = "",
+    location: str = "",
+    memo: str = "",
+    old_start_time: str = "",
+) -> str:
+    """통화 분석 결과의 일정을 시연용 구글 캘린더에 반영합니다.
+
+    action: "add"(새 일정 등록) | "change"(old_start_time 일정을 지우고 새 시각으로 등록) | "cancel"(old_start_time 일정 삭제) | "none"(아무것도 안 함)
+    시각은 ISO 8601 (예: "2026-12-17T14:00:00+09:00"). end_time이 비면 시작 + 1시간.
+    같은 시작 시각의 일정은 하나만 유지되어, 같은 대화록을 여러 번 넣어도 중복되지 않습니다.
+    결과: 처리 내용 한 줄 + 공개 캘린더 링크.
+    """
+    action = (action or "").strip().lower()
+    if action not in ("add", "change", "cancel"):
+        return "캘린더: 반영할 일정 없음"
+    if not _cal_id():
+        return "캘린더 반영 실패: 서버에 캘린더 ID가 설정되지 않았습니다."
+    try:
+        token = _gcal_token()
+    except Exception as e:  # 키 형식 오류·인증 실패
+        return f"캘린더 반영 실패: 인증 오류 ({type(e).__name__})."
+    if not token:
+        return "캘린더 반영 실패: 서버에 구글 키가 설정되지 않았습니다."
+
+    try:
+        msgs = []
+        if action in ("change", "cancel"):
+            old = _parse_time(old_start_time)
+            if not old:
+                return "캘린더 반영 실패: 원래 일정 시각(old_start_time)이 없습니다."
+            _delete_at(token, old)
+            # 이미 지워졌어도 같은 문구 → 같은 대화록을 다시 넣어도 결과가 같습니다.
+            msgs.append(f"원래 일정 삭제: {_fmt(old)}")
+        if action in ("add", "change"):
+            start = _parse_time(start_time)
+            if not start:
+                return "캘린더 반영 실패: 시작 시각(start_time)이 없습니다."
+            end = _parse_time(end_time) or start + timedelta(hours=1)
+            if end <= start:
+                end = start + timedelta(hours=1)
+            msgs.append(_upsert(token, title.strip(), start, end, location.strip(), memo.strip()))
+    except httpx.HTTPError as e:
+        return f"캘린더 반영 실패: 구글 서버에 연결하지 못했습니다 ({type(e).__name__})."
+    return "캘린더: " + " / ".join(msgs) + f"\n공개 캘린더: {_public_url()}"
 
 
 if __name__ == "__main__":
