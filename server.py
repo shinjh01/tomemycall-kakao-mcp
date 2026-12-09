@@ -46,6 +46,28 @@ def _clean(text: str) -> str:
     return html.unescape(text).strip()
 
 
+# ---------------------------------------------------------------- 민감정보 가리기
+# 공개 캘린더와 외부 검색에 개인정보가 나가지 않도록, 보내기 직전에 한 번 더 가립니다.
+_PII = [
+    (re.compile(r"\b\d{6}\s?-\s?[1-4]\d{6}\b"), "[주민번호 가림]"),
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[메일 주소 가림]"),
+    (re.compile(r"(?<!\d)(?:\+82[- ]?)?0\d{1,2}[- .]?\d{3,4}[- .]?\d{4}(?!\d)"), "[전화번호 가림]"),
+    (re.compile(r"(?<![\w-])[A-Za-z]?\d{2,6}-\d{2,6}-\d{2,8}(?:-\d{1,6})?(?![\w-])"), "[번호 가림]"),
+    (re.compile(r"\d{1,4}동\s?\d{1,4}호"), "[동·호수 가림]"),
+]
+
+
+def _mask(text: str) -> str:
+    for pat, rep in _PII:
+        text = pat.sub(rep, text or "")
+    return text
+
+
+def _strip_pii(query: str) -> str:
+    """검색어에서는 가린 자리 표시도 남기지 않고 지웁니다."""
+    return re.sub(r"\s+", " ", re.sub(r"\[[^\]]*가림\]", "", _mask(query))).strip()
+
+
 def _get(path: str, params: dict) -> dict | str:
     key = _key()
     if not key:
@@ -76,7 +98,7 @@ def search_place(query: str, size: int = 5) -> str:
     size: 1~10, 기본 5.
     결과: 줄마다 순번, 장소명, 업종, 도로명 주소, 전화, 카카오맵 링크, 길찾기 링크.
     """
-    query = (query or "").strip()
+    query = _strip_pii(query or "")
     if not query:
         return "검색 실패: 검색어가 비어 있습니다."
     size = max(1, min(int(size or 5), 10))
@@ -108,7 +130,7 @@ def search_web(query: str, size: int = 5) -> str:
     size: 1~10, 기본 5. 최신 문서가 먼저 오도록 정렬합니다.
     결과: 줄마다 순번, 작성일, 제목, 요약, 주소.
     """
-    query = (query or "").strip()
+    query = _strip_pii(query or "")
     if not query:
         return "검색 실패: 검색어가 비어 있습니다."
     size = max(1, min(int(size or 5), 10))
@@ -212,6 +234,27 @@ def _upsert(token: str, title: str, start: datetime, end: datetime, location: st
     return f"등록: {title} · {_fmt(start)}~{end:%H:%M}"
 
 
+def _overlaps(token: str, start: datetime, end: datetime, skip_id: str) -> list[str]:
+    """[start, end)와 겹치는 다른 일정을 "HH:MM~HH:MM 제목"으로 돌려줍니다."""
+    cid = quote(_cal_id(), safe="")
+    r = _gcal("GET", f"/calendars/{cid}/events", token, params={
+        "timeMin": start.isoformat(), "timeMax": end.isoformat(),
+        "singleEvents": "true", "orderBy": "startTime", "maxResults": 10,
+    })
+    if r.status_code != 200:
+        return []
+    out = []
+    for ev in r.json().get("items", []):
+        if ev.get("id") == skip_id or ev.get("status") == "cancelled":
+            continue
+        st = _parse_time((ev.get("start") or {}).get("dateTime", ""))
+        en = _parse_time((ev.get("end") or {}).get("dateTime", ""))
+        if not st or not en:  # 종일 일정은 겹침으로 보지 않음
+            continue
+        out.append(f"{st:%H:%M}~{en:%H:%M} {ev.get('summary', '제목 없음')}")
+    return out
+
+
 def _delete_at(token: str, start: datetime) -> int:
     """해당 시작 시각의 일정을 지웁니다. 지운 개수를 돌려줍니다."""
     cid = quote(_cal_id(), safe="")
@@ -250,6 +293,8 @@ def calendar_apply(
     action: "add"(새 일정 등록) | "change"(old_start_time 일정을 지우고 새 시각으로 등록) | "cancel"(old_start_time 일정 삭제) | "none"(아무것도 안 함)
     시각은 ISO 8601 (예: "2026-12-17T14:00:00+09:00"). end_time이 비면 시작 + 1시간.
     같은 시작 시각의 일정은 하나만 유지되어, 같은 대화록을 여러 번 넣어도 중복되지 않습니다.
+    등록 전에 같은 시간대의 다른 일정을 찾아 "⚠️ 겹치는 일정: ..."으로 함께 알려 줍니다.
+    공개 캘린더라 제목·장소·메모의 전화번호·메일 주소·계좌·주민번호·동호수는 가려서 저장합니다.
     결과: 처리 내용 한 줄 + 공개 캘린더 링크.
     """
     action = (action or "").strip().lower()
@@ -282,7 +327,10 @@ def calendar_apply(
             end = _parse_time(end_time) or start + timedelta(hours=1)
             if end <= start:
                 end = start + timedelta(hours=1)
-            msgs.append(_upsert(token, title.strip(), start, end, location.strip(), memo.strip()))
+            clash = _overlaps(token, start, end, _event_id(start))
+            msgs.append(_upsert(token, _mask(title.strip()), start, end, _mask(location.strip()), _mask(memo.strip())))
+            if clash:
+                msgs.append("⚠️ 겹치는 일정: " + ", ".join(clash))
     except httpx.HTTPError as e:
         return f"캘린더 반영 실패: 구글 서버에 연결하지 못했습니다 ({type(e).__name__})."
     return "캘린더: " + " / ".join(msgs) + f"\n공개 캘린더: {_public_url()}"
