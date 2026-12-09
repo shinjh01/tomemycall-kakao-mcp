@@ -270,9 +270,11 @@ def calendar_apply(
             old = _parse_time(old_start_time)
             if not old:
                 return "캘린더 반영 실패: 원래 일정 시각(old_start_time)이 없습니다."
-            _delete_at(token, old)
-            # 이미 지워졌어도 같은 문구 → 같은 대화록을 다시 넣어도 결과가 같습니다.
-            msgs.append(f"원래 일정 삭제: {_fmt(old)}")
+            if _delete_at(token, old):
+                msgs.append(f"원래 일정 삭제: {_fmt(old)}")
+            else:
+                # 없는 일정을 지웠다고 말하지 않습니다.
+                msgs.append(f"원래 일정({_fmt(old)})은 캘린더에 없어 지울 것 없음")
         if action in ("add", "change"):
             start = _parse_time(start_time)
             if not start:
