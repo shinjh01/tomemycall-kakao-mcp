@@ -8,7 +8,7 @@ Be My Agent 빌더의 MCP Server(Git 소스 빌드)로 배포합니다.
 | 이름 | 하는 일 |
 |---|---|
 | `search_place(query, size=5)` | 카카오 로컬 키워드 장소 검색 → 장소명·업종·주소·전화·카카오맵 링크·길찾기 링크 |
-| `search_web(query, size=5)` | 다음 웹 문서 검색(최신순) → 작성일·제목·요약·주소 |
+| `search_web(query, size=5)` | 다음 웹 문서 검색(정확도순) → 작성일·제목·요약·주소 |
 | `calendar_apply(action, title, start_time, end_time, location, memo, old_start_time)` | 시연용 공개 구글 캘린더에 일정 등록(add)·변경(change)·취소(cancel) |
 
 - 요청은 `dapi.kakao.com`(검색)과 `googleapis.com`(캘린더) 고정 주소로만 보냅니다.

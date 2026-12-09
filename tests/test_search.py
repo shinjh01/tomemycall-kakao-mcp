@@ -65,7 +65,7 @@ def test_search_web_cleans_html_and_sorts_recent(kakao):
         ]
     }
     out = server.search_web("카카오엔터프라이즈", 3)
-    assert kakao.requests[-1]["params"]["sort"] == "recency"
+    assert kakao.requests[-1]["params"]["sort"] == "accuracy"
     line = out.splitlines()[1]
     assert line.startswith("1. 2026-12-01 | 카카오 & 소식 | ")
     assert line.endswith("| https://news.example.com/1")

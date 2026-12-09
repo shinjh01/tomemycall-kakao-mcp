@@ -127,14 +127,14 @@ def search_web(query: str, size: int = 5) -> str:
 
     면접 회사 소개·최근 소식, 통화 중 나온 모르는 개념을 알아볼 때 씁니다.
     query 예: "카카오엔터프라이즈", "GA4 전환율".
-    size: 1~10, 기본 5. 최신 문서가 먼저 오도록 정렬합니다.
+    size: 1~10, 기본 5. 검색어와 가까운 문서가 먼저 오도록 정렬합니다.
     결과: 줄마다 순번, 작성일, 제목, 요약, 주소.
     """
     query = _strip_pii(query or "")
     if not query:
         return "검색 실패: 검색어가 비어 있습니다."
     size = max(1, min(int(size or 5), 10))
-    data = _get("/v2/search/web", {"query": query, "size": size, "sort": "recency"})
+    data = _get("/v2/search/web", {"query": query, "size": size, "sort": "accuracy"})
     if isinstance(data, str):
         return data
     docs = data.get("documents") or []
