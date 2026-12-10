@@ -9,7 +9,8 @@ Be My Agent 빌더의 MCP Server(Git 소스 빌드)로 배포합니다.
 |---|---|
 | `search_place(query, size=5)` | 카카오 로컬 키워드 장소 검색 → 장소명·업종·주소·전화·카카오맵 링크·길찾기 링크 |
 | `search_web(query, size=5)` | 다음 웹 문서 검색(정확도순) → 작성일·제목·요약·주소 |
-| `calendar_apply(action, title, start_time, end_time, location, memo, old_start_time)` | 시연용 공개 구글 캘린더에 일정 등록(add)·변경(change)·취소(cancel) |
+| `calendar_apply(action, title, start_time, end_time, location, memo, old_start_time, booking_key)` | 시연용 공개 구글 캘린더에 일정 등록(add)·변경(change)·취소(cancel) |
+| `kakao_memo(text, link)` | 카카오톡 '나에게 보내기'로 통화 요약(200자 안)을 내 카톡에 기록. link는 버튼 하나 |
 
 - 요청은 `dapi.kakao.com`(검색)과 `googleapis.com`(캘린더) 고정 주소로만 보냅니다.
 - 오류가 나도 예외 대신 `검색 실패: …` / `캘린더 반영 실패: …` 텍스트를 돌려줍니다.
@@ -22,6 +23,8 @@ Be My Agent 빌더의 MCP Server(Git 소스 빌드)로 배포합니다.
 - 전송 방식: MCP Streamable HTTP, 경로 `/mcp`, 포트 8000 (`MCP_PORT`로 변경)
 - 시크릿
   - `KAKAO_REST_API_KEY`: Kakao Developers REST API 키 (카카오맵 사용 설정 ON)
+  - `KAKAO_REFRESH_TOKEN`: (선택) 카카오 로그인 리프레시 토큰. 같은 카카오 앱에서 카카오 로그인과 '카카오톡 메시지 전송'(talk_message) 동의를 켜고 본인 계정으로 받음. 없으면 kakao_memo만 "실패" 안내를 돌려줌
+  - `KAKAO_CLIENT_SECRET`: (선택) 카카오 로그인 Client Secret을 켰을 때만
   - `GOOGLE_SA_KEY`: 구글 서비스 계정 키 JSON 전체 (캘린더를 이 서비스 계정에 "일정 변경" 권한으로 공유)
 - 환경 변수
   - `GOOGLE_CALENDAR_ID`: 시연 캘린더 ID (`…@group.calendar.google.com`)

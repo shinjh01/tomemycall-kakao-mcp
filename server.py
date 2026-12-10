@@ -4,8 +4,9 @@
 - search_place: 카카오 로컬 키워드 장소 검색 (장소명·주소·카카오맵 링크·길찾기 링크)
 - search_web: 다음 웹 문서 검색 (제목·요약·주소·작성일)
 - calendar_apply: 시연용 구글 캘린더에 일정 등록·변경·취소 (서비스 계정, 시크릿 GOOGLE_SA_KEY)
+- kakao_memo: 카카오톡 '나에게 보내기'로 통화 요약 기록 (시크릿 KAKAO_REFRESH_TOKEN, 선택 KAKAO_CLIENT_SECRET)
 
-요청은 고정 주소 dapi.kakao.com(검색)과 googleapis.com(캘린더)으로만 보냅니다. REST API 키는 환경 변수
+요청은 고정 주소 dapi.kakao.com(검색), kauth/kapi.kakao.com(나에게 보내기), googleapis.com(캘린더)으로만 보냅니다. REST API 키는 환경 변수
 KAKAO_REST_API_KEY(시크릿)로만 받고, 결과·로그에 출력하지 않습니다.
 오류가 나도 예외를 던지지 않고 "검색 실패: ..." 텍스트를 돌려줘 에이전트가 멈추지 않게 합니다.
 """
@@ -433,6 +434,87 @@ def calendar_apply(
     except httpx.HTTPError as e:
         return f"캘린더 반영 실패: 구글 서버에 연결하지 못했습니다 ({type(e).__name__})."
     return "캘린더: " + " / ".join(msgs) + f"\n공개 캘린더: {_public_url()}"
+
+
+# ---------------------------------------------------------------- 카카오톡 나에게 보내기
+KAUTH_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
+KAPI_MEMO_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
+MEMO_MAX = 200  # 카카오 텍스트 메시지 한 통 제한
+_memo_cache: dict = {"token": "", "exp": 0.0, "refresh": ""}
+
+
+def _now_ts() -> float:
+    return datetime.now(timezone.utc).timestamp()
+
+
+def _kakao_user_token() -> str | None:
+    """리프레시 토큰으로 사용자 토큰을 받아 만료 전까지 재사용합니다. 토큰은 결과·로그에 내보내지 않습니다."""
+    if _memo_cache["token"] and _now_ts() < _memo_cache["exp"] - 60:
+        return _memo_cache["token"]
+    refresh = _memo_cache["refresh"] or os.environ.get("KAKAO_REFRESH_TOKEN", "").strip()
+    key = _key()
+    if not refresh or not key:
+        return None
+    data = {"grant_type": "refresh_token", "client_id": key, "refresh_token": refresh}
+    secret = os.environ.get("KAKAO_CLIENT_SECRET", "").strip()
+    if secret:
+        data["client_secret"] = secret
+    try:
+        r = httpx.post(KAUTH_TOKEN_URL, data=data, timeout=TIMEOUT)
+        if r.status_code != 200:
+            return None
+        j = r.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    tok = j.get("access_token", "")
+    if not tok:
+        return None
+    _memo_cache["token"] = tok
+    _memo_cache["exp"] = _now_ts() + float(j.get("expires_in", 0) or 0)
+    if j.get("refresh_token"):  # 만료가 가까우면 카카오가 새 리프레시 토큰을 줌 → 서버가 켜져 있는 동안 사용
+        _memo_cache["refresh"] = j["refresh_token"]
+    return tok
+
+
+def _fit(text: str, limit: int = MEMO_MAX) -> str:
+    text = re.sub(r"\n{3,}", "\n\n", (text or "").strip())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+@mcp.tool()
+def kakao_memo(text: str, link: str = "") -> str:
+    """카카오톡 '나에게 보내기'로 통화 요약을 내 카톡(나와의 채팅)에 기록합니다.
+
+    text: 보낼 요약 (200자 안. 넘으면 잘라 보냄). 예: "📞 [미팅·약속] 민수 저녁 약속\n📅 12/19(토) 18:00 홍대입구역\n✅ 고깃집 찾아 보내기"
+    link: (선택) 버튼으로 붙일 주소 하나. 카카오맵 길찾기나 지도 링크. 없으면 빈 값.
+    한 요청에 한 번만 부릅니다.
+    """
+    body = _fit(text)
+    if not body:
+        return "카톡 기록 안 함: 보낼 내용이 비어 있습니다."
+    tok = _kakao_user_token()
+    if not tok:
+        return "카톡 기록 실패: 서버에 카카오 로그인 토큰이 설정되지 않았거나 만료되었습니다."
+    link = (link or "").strip()
+    tmpl: dict = {"object_type": "text", "text": body, "link": {}}
+    if link.startswith(("https://", "http://")):
+        tmpl["link"] = {"web_url": link, "mobile_web_url": link}
+        tmpl["button_title"] = "지도 보기" if "map.kakao.com" in link else "열기"
+    try:
+        r = httpx.post(
+            KAPI_MEMO_URL,
+            headers={"Authorization": f"Bearer {tok}"},
+            data={"template_object": json.dumps(tmpl, ensure_ascii=False)},
+            timeout=TIMEOUT,
+        )
+    except httpx.HTTPError as e:
+        return f"카톡 기록 실패: 카카오 서버에 연결하지 못했습니다 ({type(e).__name__})."
+    if r.status_code == 401:
+        _memo_cache["token"] = ""
+        return "카톡 기록 실패: 카카오 로그인 토큰이 만료되었습니다."
+    if r.status_code != 200:
+        return f"카톡 기록 실패: 카카오 응답 코드 {r.status_code}."
+    return "카톡 기록: 나와의 채팅에 저장함"
 
 
 if __name__ == "__main__":
