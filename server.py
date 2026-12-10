@@ -195,10 +195,31 @@ def _parse_time(s: str) -> datetime | None:
     return dt.astimezone(KST).replace(second=0, microsecond=0)
 
 
-def _event_id(start: datetime) -> str:
-    # 같은 시작 시각이면 같은 ID → 여러 번 실행해도 일정이 하나만 남습니다.
-    key = start.strftime("%Y%m%dT%H%M")
+def _event_id(start: datetime, booking_key: str = "") -> str:
+    # 같은 시작 시각(+ 같은 예약자)이면 같은 ID → 여러 번 실행해도 일정이 하나만 남습니다.
+    # 예약자 이름이 없으면 예전과 같은 ID(개인 비서 모드와 호환).
+    key = start.strftime("%Y%m%dT%H%M") + (f"|{booking_key}" if booking_key else "")
     return "tmc" + hashlib.sha1(key.encode()).hexdigest()[:26]
+
+
+# 예약자를 구분할 수 없는 말은 예약자 이름으로 쓰지 않습니다.
+_VAGUE_KEYS = {"손님", "고객", "손님님", "고객님", "예약자", "상대", "모름", "없음"}
+
+
+def _clean_key(booking_key: str) -> str:
+    k = re.sub(r"\s+", " ", (booking_key or "").strip())[:30]
+    return "" if len(k) < 2 or k in _VAGUE_KEYS else k
+
+
+def _parse_day(s: str) -> datetime | None:
+    """"2027-06-12" 처럼 날짜만 있으면 그날 0시(한국)를 돌려줍니다."""
+    s = (s or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return None
+    try:
+        return datetime.fromisoformat(s).replace(tzinfo=KST)
+    except ValueError:
+        return None
 
 
 def _gcal(method: str, path: str, token: str, **kw) -> httpx.Response:
@@ -214,9 +235,10 @@ def _fmt(dt: datetime) -> str:
     return f"{dt.month}/{dt.day}({wd}) {dt:%H:%M}"
 
 
-def _upsert(token: str, title: str, start: datetime, end: datetime, location: str, memo: str) -> str:
+def _upsert(token: str, title: str, start: datetime, end: datetime, location: str, memo: str,
+            eid: str = "") -> str:
     cid = quote(_cal_id(), safe="")
-    eid = _event_id(start)
+    eid = eid or _event_id(start)
     body = {
         "id": eid,
         "summary": title or "통화 일정",
@@ -255,8 +277,60 @@ def _overlaps(token: str, start: datetime, end: datetime, skip_id: str) -> list[
     return out
 
 
-def _delete_at(token: str, start: datetime) -> int:
-    """해당 시작 시각의 일정을 지웁니다. 지운 개수를 돌려줍니다."""
+def _list_events(token: str, tmin: datetime, tmax: datetime) -> list[dict]:
+    """기간 안의 시각 있는 일정(종일 일정 제외)을 모두 가져옵니다."""
+    cid = quote(_cal_id(), safe="")
+    out, page = [], None
+    for _ in range(10):
+        params = {"timeMin": tmin.isoformat(), "timeMax": tmax.isoformat(),
+                  "singleEvents": "true", "orderBy": "startTime", "maxResults": 250}
+        if page:
+            params["pageToken"] = page
+        r = _gcal("GET", f"/calendars/{cid}/events", token, params=params)
+        if r.status_code != 200:
+            break
+        j = r.json()
+        for ev in j.get("items", []):
+            if ev.get("status") == "cancelled" or "dateTime" not in (ev.get("start") or {}):
+                continue
+            out.append(ev)
+        page = j.get("nextPageToken")
+        if not page:
+            break
+    return out
+
+
+def _find_booking(token: str, key: str, day: datetime | None, skip_id: str) -> list[tuple[dict, datetime]]:
+    """제목에 예약자 이름(key)이 든 일정을 찾습니다. day가 있으면 그날만, 없으면 앞으로 400일."""
+    if day:
+        tmin, tmax = day, day + timedelta(days=1)
+    else:
+        now = datetime.now(KST)
+        tmin, tmax = now - timedelta(days=1), now + timedelta(days=400)
+    found = []
+    for ev in _list_events(token, tmin, tmax):
+        if ev.get("id") == skip_id or key not in (ev.get("summary") or ""):
+            continue
+        st = _parse_time(ev["start"]["dateTime"])
+        if st:
+            found.append((ev, st))
+    return found
+
+
+def _delete_id(token: str, eid: str) -> bool:
+    cid = quote(_cal_id(), safe="")
+    return _gcal("DELETE", f"/calendars/{cid}/events/{eid}", token).status_code in (200, 204)
+
+
+def _delete_at(token: str, start: datetime, booking_key: str = "") -> int:
+    """해당 시작 시각의 일정을 지웁니다. 예약자 이름이 있으면 그 이름이 든 일정만 지웁니다."""
+    if booking_key:
+        n = 0
+        evs = [ev for ev in _list_events(token, start - timedelta(minutes=1), start + timedelta(minutes=1))
+               if _parse_time(ev["start"]["dateTime"]) == start and booking_key in (ev.get("summary") or "")]
+        for ev in evs:
+            n += _delete_id(token, ev["id"])
+        return n
     cid = quote(_cal_id(), safe="")
     n = 0
     r = _gcal("DELETE", f"/calendars/{cid}/events/{_event_id(start)}", token)
@@ -287,12 +361,16 @@ def calendar_apply(
     location: str = "",
     memo: str = "",
     old_start_time: str = "",
+    booking_key: str = "",
 ) -> str:
     """통화 분석 결과의 일정을 시연용 구글 캘린더에 반영합니다.
 
     action: "add"(새 일정 등록) | "change"(old_start_time 일정을 지우고 새 시각으로 등록) | "cancel"(old_start_time 일정 삭제) | "none"(아무것도 안 함)
     시각은 ISO 8601 (예: "2026-12-17T14:00:00+09:00"). end_time이 비면 시작 + 1시간.
     같은 시작 시각의 일정은 하나만 유지되어, 같은 대화록을 여러 번 넣어도 중복되지 않습니다.
+    booking_key: 가게 예약이면 예약자 이름(예: "박OO님"). 주면 같은 시각에 예약자별로 따로 저장하고,
+      change·cancel에서 old_start_time을 모를 때 이 이름으로 캘린더(예약 장부)에서 원래 예약을 찾습니다.
+      old_start_time에 날짜만("2027-06-12") 주면 그날에서만 찾습니다. 후보가 여러 개면 지우지 않고 알려 줍니다.
     등록 전에 같은 시간대의 다른 일정을 찾아 "⚠️ 겹치는 일정: ..."으로 함께 알려 줍니다.
     공개 캘린더라 제목·장소·메모의 전화번호·메일 주소·계좌·주민번호·동호수는 가려서 저장합니다.
     결과: 처리 내용 한 줄 + 공개 캘린더 링크.
@@ -311,15 +389,33 @@ def calendar_apply(
 
     try:
         msgs = []
+        key = _clean_key(booking_key)
+        new_start = _parse_time(start_time) if action == "change" else None
+        new_id = _event_id(new_start, key) if new_start else ""
         if action in ("change", "cancel"):
-            old = _parse_time(old_start_time)
-            if not old:
-                return "캘린더 반영 실패: 원래 일정 시각(old_start_time)이 없습니다."
-            if _delete_at(token, old):
-                msgs.append(f"원래 일정 삭제: {_fmt(old)}")
+            day = _parse_day(old_start_time)
+            old = None if day else _parse_time(old_start_time)
+            if old:
+                if _delete_at(token, old, key):
+                    msgs.append(f"원래 일정 삭제: {_fmt(old)}")
+                else:
+                    # 없는 일정을 지웠다고 말하지 않습니다.
+                    msgs.append(f"원래 일정({_fmt(old)})은 캘린더에 없어 지울 것 없음")
+            elif key:
+                found = _find_booking(token, key, day, new_id)
+                if len(found) == 1:
+                    ev, st = found[0]
+                    if _delete_id(token, ev["id"]):
+                        msgs.append(f"원래 예약을 장부에서 찾아 삭제: {_fmt(st)} {ev.get('summary', '')}")
+                    else:
+                        msgs.append("원래 예약을 찾았지만 지우지 못함")
+                elif not found:
+                    msgs.append(f"원래 예약({key})을 캘린더에서 찾지 못함 — 예약 장부에서 확인")
+                else:
+                    cands = ", ".join(f"{_fmt(st)} {ev.get('summary', '')}" for ev, st in found[:5])
+                    msgs.append(f"원래 예약 후보가 {len(found)}개라 지우지 않음: {cands}")
             else:
-                # 없는 일정을 지웠다고 말하지 않습니다.
-                msgs.append(f"원래 일정({_fmt(old)})은 캘린더에 없어 지울 것 없음")
+                return "캘린더 반영 실패: 원래 일정 시각(old_start_time)이 없습니다."
         if action in ("add", "change"):
             start = _parse_time(start_time)
             if not start:
@@ -327,8 +423,11 @@ def calendar_apply(
             end = _parse_time(end_time) or start + timedelta(hours=1)
             if end <= start:
                 end = start + timedelta(hours=1)
-            clash = _overlaps(token, start, end, _event_id(start))
-            msgs.append(_upsert(token, _mask(title.strip()), start, end, _mask(location.strip()), _mask(memo.strip())))
+            eid = _event_id(start, key)
+            # 가게 예약(예약자 이름 있음)은 같은 타임에 여러 팀이 정상이라 겹침 경고를 하지 않습니다.
+            clash = [] if key else _overlaps(token, start, end, eid)
+            msgs.append(_upsert(token, _mask(title.strip()), start, end, _mask(location.strip()), _mask(memo.strip()),
+                                eid))
             if clash:
                 msgs.append("⚠️ 겹치는 일정: " + ", ".join(clash))
     except httpx.HTTPError as e:

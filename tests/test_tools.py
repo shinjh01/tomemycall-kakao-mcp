@@ -11,7 +11,7 @@ def test_exactly_three_tools_with_expected_args():
     props = {name: set(t.inputSchema["properties"]) for name, t in tools.items()}
     assert props["search_place"] == {"query", "size"}
     assert props["search_web"] == {"query", "size"}
-    assert props["calendar_apply"] == {"action", "title", "start_time", "end_time", "location", "memo", "old_start_time"}
+    assert props["calendar_apply"] == {"action", "title", "start_time", "end_time", "location", "memo", "old_start_time", "booking_key"}
     assert tools["calendar_apply"].inputSchema["required"] == ["action"]
 
 
