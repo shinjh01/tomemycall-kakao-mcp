@@ -4,7 +4,8 @@
 - search_place: 카카오 로컬 키워드 장소 검색 (장소명·주소·카카오맵 링크·길찾기 링크)
 - search_web: 다음 웹 문서 검색 (제목·요약·주소·작성일)
 - calendar_apply: 시연용 구글 캘린더에 일정 등록·변경·취소 (서비스 계정, 시크릿 GOOGLE_SA_KEY)
-- kakao_memo: 카카오톡 '나에게 보내기'로 통화 요약 기록 (시크릿 KAKAO_REFRESH_TOKEN, 선택 KAKAO_CLIENT_SECRET)
+- kakao_memo: 카카오톡 '나에게 보내기'로 통화 요약 기록 (시크릿 KAKAO_REFRESH_TOKEN·KAKAO_MEMO_OWNER_CODE, 선택 KAKAO_CLIENT_SECRET).
+  토큰 주인의 기록 코드가 맞을 때만 보내므로, 다른 사람이 에이전트를 실행해도 주인 카톡으로 가지 않습니다.
 
 요청은 고정 주소 dapi.kakao.com(검색), kauth/kapi.kakao.com(나에게 보내기), googleapis.com(캘린더)으로만 보냅니다. REST API 키는 환경 변수
 KAKAO_REST_API_KEY(시크릿)로만 받고, 결과·로그에 출력하지 않습니다.
@@ -12,6 +13,7 @@ KAKAO_REST_API_KEY(시크릿)로만 받고, 결과·로그에 출력하지 않�
 """
 
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -482,13 +484,18 @@ def _fit(text: str, limit: int = MEMO_MAX) -> str:
 
 
 @mcp.tool()
-def kakao_memo(text: str, link: str = "") -> str:
-    """카카오톡 '나에게 보내기'로 통화 요약을 내 카톡(나와의 채팅)에 기록합니다.
+def kakao_memo(text: str, link: str = "", owner_code: str = "") -> str:
+    """카카오톡 '나에게 보내기'로 통화 요약을 토큰 주인의 카톡(나와의 채팅)에 기록합니다.
 
     text: 보낼 요약 (200자 안. 넘으면 잘라 보냄). 예: "📞 [미팅·약속] 민수 저녁 약속\n📅 12/19(토) 18:00 홍대입구역\n✅ 고깃집 찾아 보내기"
     link: (선택) 버튼으로 붙일 주소 하나. 카카오맵 길찾기나 지도 링크. 없으면 빈 값.
+    owner_code: 입력에 있던 "기록 코드: …" 값 그대로. 코드가 없거나 다르면 보내지 않습니다(다른 사람 실행 결과가 주인 카톡으로 가지 않게).
     한 요청에 한 번만 부릅니다.
     """
+    want = os.environ.get("KAKAO_MEMO_OWNER_CODE", "").strip()
+    got = (owner_code or "").strip()
+    if not want or not got or not hmac.compare_digest(want.encode(), got.encode()):
+        return "카톡 기록 안 함: 기록 코드가 없어 보내지 않았습니다(토큰 주인 전용)."
     body = _fit(text)
     if not body:
         return "카톡 기록 안 함: 보낼 내용이 비어 있습니다."

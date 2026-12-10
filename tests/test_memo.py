@@ -10,6 +10,11 @@ from conftest import KAKAO_KEY
 
 REFRESH = "test-refresh-token-1111"
 ACCESS = "test-access-token-2222"
+OWNER = "owner-code-3333"
+
+
+def memo(text, link=""):
+    return server.kakao_memo(text, link, OWNER)
 
 
 class FakePost:
@@ -39,6 +44,7 @@ def post(monkeypatch):
     fake = FakePost()
     monkeypatch.setenv("KAKAO_REST_API_KEY", KAKAO_KEY)
     monkeypatch.setenv("KAKAO_REFRESH_TOKEN", REFRESH)
+    monkeypatch.setenv("KAKAO_MEMO_OWNER_CODE", OWNER)
     monkeypatch.delenv("KAKAO_CLIENT_SECRET", raising=False)
     monkeypatch.setattr(server.httpx, "post", fake)
     monkeypatch.setattr(server, "_memo_cache", {"token": "", "exp": 0.0, "refresh": ""})
@@ -50,7 +56,7 @@ def _sent(post):
 
 
 def test_sends_to_fixed_hosts_with_bearer_token(post):
-    out = server.kakao_memo("📞 민수 저녁 약속\n📅 12/19(토) 18:00", "https://map.kakao.com/link/to/홍대,37.5,126.9")
+    out = memo("📞 민수 저녁 약속\n📅 12/19(토) 18:00", "https://map.kakao.com/link/to/홍대,37.5,126.9")
     assert out == "카톡 기록: 나와의 채팅에 저장함"
     assert [c["url"] for c in post.calls] == [server.KAUTH_TOKEN_URL, server.KAPI_MEMO_URL]
     assert post.calls[0]["data"] == {"grant_type": "refresh_token", "client_id": KAKAO_KEY, "refresh_token": REFRESH}
@@ -62,50 +68,68 @@ def test_sends_to_fixed_hosts_with_bearer_token(post):
 
 
 def test_reuses_access_token_until_expiry(post):
-    server.kakao_memo("첫 번째")
-    server.kakao_memo("두 번째")
+    memo("첫 번째")
+    memo("두 번째")
     assert [c["url"] for c in post.calls].count(server.KAUTH_TOKEN_URL) == 1
 
 
 def test_long_text_is_cut_to_200_chars(post):
-    server.kakao_memo("가" * 500)
+    memo("가" * 500)
     assert len(_sent(post)["text"]) == 200
 
 
 def test_no_link_or_bad_link_gives_empty_link(post):
-    server.kakao_memo("요약", "javascript:alert(1)")
+    memo("요약", "javascript:alert(1)")
     t = _sent(post)
     assert t["link"] == {} and "button_title" not in t
 
 
 def test_client_secret_is_sent_when_set(post, monkeypatch):
     monkeypatch.setenv("KAKAO_CLIENT_SECRET", "sec")
-    server.kakao_memo("요약")
+    memo("요약")
     assert post.calls[0]["data"]["client_secret"] == "sec"
 
 
 def test_rotated_refresh_token_is_kept_in_memory(post):
     post.new_refresh = "rotated-3333"
-    server.kakao_memo("요약")
+    memo("요약")
     assert server._memo_cache["refresh"] == "rotated-3333"
 
 
 def test_missing_token_or_empty_text(post, monkeypatch):
-    assert server.kakao_memo("   ").startswith("카톡 기록 안 함")
+    assert memo("   ").startswith("카톡 기록 안 함")
     monkeypatch.delenv("KAKAO_REFRESH_TOKEN")
-    assert server.kakao_memo("요약").startswith("카톡 기록 실패")
+    assert memo("요약").startswith("카톡 기록 실패")
     assert post.calls == []
 
 
 def test_failures_return_text_not_exceptions(post):
     post.token_status = 400
-    assert server.kakao_memo("요약").startswith("카톡 기록 실패")
+    assert memo("요약").startswith("카톡 기록 실패")
     post.token_status = 200
     post.send_status = 401
-    assert "만료" in server.kakao_memo("요약")
+    assert "만료" in memo("요약")
     assert server._memo_cache["token"] == ""
     post.send_status = 500
-    assert "500" in server.kakao_memo("요약")
+    assert "500" in memo("요약")
     post.raise_error = True
     server._memo_cache["token"] = ""
-    assert server.kakao_memo("요약").startswith("카톡 기록 실패")
+    assert memo("요약").startswith("카톡 기록 실패")
+
+
+@pytest.mark.parametrize("code", ["", "wrong-code", "owner-code-333", " "])
+def test_other_people_never_reach_owner_kakao(post, code):
+    out = server.kakao_memo("요약", "", code)
+    assert out.startswith("카톡 기록 안 함")
+    assert post.calls == []  # 카카오에 요청조차 하지 않음
+    assert OWNER not in out
+
+
+def test_no_owner_code_secret_means_never_send(post, monkeypatch):
+    monkeypatch.delenv("KAKAO_MEMO_OWNER_CODE")
+    assert server.kakao_memo("요약", "", OWNER).startswith("카톡 기록 안 함")
+    assert post.calls == []
+
+
+def test_owner_code_with_spaces_still_matches(post):
+    assert server.kakao_memo("요약", "", "  " + OWNER + "\n") == "카톡 기록: 나와의 채팅에 저장함"
