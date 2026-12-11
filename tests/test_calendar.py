@@ -10,6 +10,31 @@ S = "2026-12-24T14:00:00+09:00"
 E = "2026-12-24T15:30:00+09:00"
 
 
+def test_talkcalendar_requires_owner_and_uses_only_its_configured_destination(monkeypatch):
+    monkeypatch.setenv("CALENDAR_BACKEND", "talk")
+    monkeypatch.setenv("KAKAO_TALKCALENDAR_ID", "user_test123")
+    monkeypatch.setenv("KAKAO_MEMO_OWNER_CODE", "test-owner-code")
+
+    def unexpected_google_call():
+        pytest.fail("톡캘린더 모드에서 구글 인증을 호출했습니다.")
+
+    calls = []
+
+    def apply(**kwargs):
+        calls.append(kwargs)
+        return "톡캘린더에 등록했습니다."
+
+    monkeypatch.setattr(server, "_gcal_token", unexpected_google_call)
+    monkeypatch.setattr(server, "_kakao_user_token", lambda purpose: "test-token" if purpose == "calendar" else None)
+    monkeypatch.setattr(server.talk_calendar, "apply", apply)
+
+    assert "본인 기록 코드" in server.calendar_apply("add", "시연 약속", S)
+    assert calls == []
+    assert "톡캘린더에 등록" in server.calendar_apply("add", "시연 약속", S, owner_code="test-owner-code")
+    assert calls[0]["calendar_id"] == "user_test123"
+    assert calls[0]["start"].isoformat() == S
+
+
 def eid(iso):
     return server._event_id(server._parse_time(iso))
 

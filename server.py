@@ -26,6 +26,8 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import service_account
 from mcp.server.fastmcp import FastMCP
 
+import talk_calendar
+
 KAKAO_BASE = "https://dapi.kakao.com"
 TIMEOUT = 10.0
 PORT = int(os.environ.get("MCP_PORT", "8000"))
@@ -355,6 +357,12 @@ def _delete_at(token: str, start: datetime, booking_key: str = "") -> int:
     return n
 
 
+def _has_owner_code(owner_code: str) -> bool:
+    want = os.environ.get("KAKAO_MEMO_OWNER_CODE", "").strip()
+    got = (owner_code or "").strip()
+    return bool(want and got and hmac.compare_digest(want.encode(), got.encode()))
+
+
 @mcp.tool()
 def calendar_apply(
     action: str,
@@ -365,22 +373,43 @@ def calendar_apply(
     memo: str = "",
     old_start_time: str = "",
     booking_key: str = "",
+    owner_code: str = "",
 ) -> str:
-    """통화 분석 결과의 일정을 시연용 구글 캘린더에 반영합니다.
+    """통화 분석 결과의 일정을 설정된 시연 캘린더에 반영합니다.
 
-    action: "add"(새 일정 등록) | "change"(old_start_time 일정을 지우고 새 시각으로 등록) | "cancel"(old_start_time 일정 삭제) | "none"(아무것도 안 함)
+    action: "add"(새 일정 등록) | "change"(old_start_time 일정을 새 시각으로 변경) | "cancel"(old_start_time 일정 삭제) | "none"(아무것도 안 함)
     시각은 ISO 8601 (예: "2026-12-17T14:00:00+09:00"). end_time이 비면 시작 + 1시간.
-    같은 시작 시각의 일정은 하나만 유지되어, 같은 대화록을 여러 번 넣어도 중복되지 않습니다.
+    owner_code: 개인용 톡캘린더를 연결한 경우 입력에 있던 "기록 코드: …"가 필요합니다.
     booking_key: 가게 예약이면 예약자 이름(예: "박OO님"). 주면 같은 시각에 예약자별로 따로 저장하고,
       change·cancel에서 old_start_time을 모를 때 이 이름으로 캘린더(예약 장부)에서 원래 예약을 찾습니다.
       old_start_time에 날짜만("2027-06-12") 주면 그날에서만 찾습니다. 후보가 여러 개면 지우지 않고 알려 줍니다.
     등록 전에 같은 시간대의 다른 일정을 찾아 "⚠️ 겹치는 일정: ..."으로 함께 알려 줍니다.
     공개 캘린더라 제목·장소·메모의 전화번호·메일 주소·계좌·주민번호·동호수는 가려서 저장합니다.
-    결과: 처리 내용 한 줄 + 공개 캘린더 링크.
+    결과: 처리 내용과 연결된 캘린더 안내.
     """
     action = (action or "").strip().lower()
     if action not in ("add", "change", "cancel"):
         return "캘린더: 반영할 일정 없음"
+    backend = os.environ.get("CALENDAR_BACKEND", "google").strip().lower()
+    if backend == "talk":
+        if not _has_owner_code(owner_code):
+            return "캘린더 반영 안 함: 개인용 톡캘린더는 본인 기록 코드가 필요합니다."
+        calendar_id = os.environ.get("KAKAO_TALKCALENDAR_ID", "").strip()
+        if not calendar_id.startswith("user_") or calendar_id == "user_":
+            return "캘린더 반영 실패: 앱에서 만든 톡캘린더 시연용 달력 ID가 필요합니다."
+        token = _kakao_user_token("calendar")
+        if not token:
+            return "캘린더 반영 실패: 톡캘린더 로그인 권한을 확인해 주세요."
+        day = _parse_day(old_start_time)
+        return talk_calendar.apply(
+            token=token, calendar_id=calendar_id, action=action,
+            title=_mask(title.strip()), start=_parse_time(start_time), end=_parse_time(end_time),
+            location=_mask(location.strip()), memo=_mask(memo.strip()),
+            old_start=None if day else _parse_time(old_start_time),
+            booking_key=_mask(_clean_key(booking_key)), old_day=day.date() if day else None,
+        )
+    if backend != "google":
+        return "캘린더 반영 실패: 서버의 CALENDAR_BACKEND 설정을 확인해 주세요."
     if not _cal_id():
         return "캘린더 반영 실패: 서버에 캘린더 ID가 설정되지 않았습니다."
     try:
@@ -443,17 +472,21 @@ KAUTH_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
 KAPI_MEMO_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
 MEMO_MAX = 200  # 카카오 텍스트 메시지 한 통 제한
 _memo_cache: dict = {"token": "", "exp": 0.0, "refresh": ""}
+_talk_calendar_cache: dict = {"token": "", "exp": 0.0, "refresh": ""}
 
 
 def _now_ts() -> float:
     return datetime.now(timezone.utc).timestamp()
 
 
-def _kakao_user_token() -> str | None:
+def _kakao_user_token(purpose: str = "memo") -> str | None:
     """리프레시 토큰으로 사용자 토큰을 받아 만료 전까지 재사용합니다. 토큰은 결과·로그에 내보내지 않습니다."""
-    if _memo_cache["token"] and _now_ts() < _memo_cache["exp"] - 60:
-        return _memo_cache["token"]
-    refresh = _memo_cache["refresh"] or os.environ.get("KAKAO_REFRESH_TOKEN", "").strip()
+    calendar = purpose == "calendar"
+    cache = _talk_calendar_cache if calendar else _memo_cache
+    env_name = "KAKAO_TALKCALENDAR_REFRESH_TOKEN" if calendar else "KAKAO_REFRESH_TOKEN"
+    if cache["token"] and _now_ts() < cache["exp"] - 60:
+        return cache["token"]
+    refresh = cache["refresh"] or os.environ.get(env_name, "").strip()
     key = _key()
     if not refresh or not key:
         return None
@@ -471,10 +504,10 @@ def _kakao_user_token() -> str | None:
     tok = j.get("access_token", "")
     if not tok:
         return None
-    _memo_cache["token"] = tok
-    _memo_cache["exp"] = _now_ts() + float(j.get("expires_in", 0) or 0)
+    cache["token"] = tok
+    cache["exp"] = _now_ts() + float(j.get("expires_in", 0) or 0)
     if j.get("refresh_token"):  # 만료가 가까우면 카카오가 새 리프레시 토큰을 줌 → 서버가 켜져 있는 동안 사용
-        _memo_cache["refresh"] = j["refresh_token"]
+        cache["refresh"] = j["refresh_token"]
     return tok
 
 
@@ -542,9 +575,7 @@ def kakao_memo(text: str, link: str = "", owner_code: str = "", button: str = ""
     owner_code: 입력에 있던 "기록 코드: …" 값 그대로. 코드가 없거나 다르면 보내지 않습니다(다른 사람 실행 결과가 주인 카톡으로 가지 않게).
     한 요청에 한 번만 부릅니다.
     """
-    want = os.environ.get("KAKAO_MEMO_OWNER_CODE", "").strip()
-    got = (owner_code or "").strip()
-    if not want or not got or not hmac.compare_digest(want.encode(), got.encode()):
+    if not _has_owner_code(owner_code):
         return "카톡 기록 안 함: 기록 코드가 없어 보내지 않았습니다(토큰 주인 전용)."
     body = _fit(text)
     if not body:
