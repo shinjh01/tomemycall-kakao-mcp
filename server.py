@@ -481,7 +481,7 @@ def _now_ts() -> float:
 
 def _kakao_user_token(purpose: str = "memo") -> str | None:
     """리프레시 토큰으로 사용자 토큰을 받아 만료 전까지 재사용합니다. 토큰은 결과·로그에 내보내지 않습니다."""
-    calendar = purpose == "calendar"
+    calendar = purpose == "calendar" or os.environ.get("CALENDAR_BACKEND", "google").strip().lower() == "talk"
     cache = _talk_calendar_cache if calendar else _memo_cache
     env_name = "KAKAO_TALKCALENDAR_REFRESH_TOKEN" if calendar else "KAKAO_REFRESH_TOKEN"
     if cache["token"] and _now_ts() < cache["exp"] - 60:
