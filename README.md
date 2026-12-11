@@ -10,7 +10,7 @@ Be My Agent 빌더의 MCP Server(Git 소스 빌드)로 배포합니다.
 | `search_place(query, size=5)` | 카카오 로컬 키워드 장소 검색 → 장소명·업종·주소·전화·카카오맵 링크·길찾기 링크 |
 | `search_web(query, size=5)` | 다음 웹 문서 검색(정확도순) → 작성일·제목·요약·주소 |
 | `calendar_apply(action, title, start_time, end_time, location, memo, old_start_time, booking_key)` | 시연용 공개 구글 캘린더에 일정 등록(add)·변경(change)·취소(cancel) |
-| `kakao_memo(text, link, owner_code)` | 카카오톡 '나에게 보내기'로 통화 요약(200자 안)을 토큰 주인 카톡에 기록. link는 버튼 하나. owner_code가 시크릿과 같을 때만 보냄 |
+| `kakao_memo(text, link, owner_code)` | 카카오톡 '나에게 보내기'로 통화 요약(200자 안)을 토큰 주인 카톡에 기록. link는 버튼 하나(이름은 주소로 자동: 길찾기·가게 보기·캘린더 보기·기사 보기·신고·조회하기·열기). owner_code가 시크릿과 같을 때만 보냄 |
 
 - 요청은 `dapi.kakao.com`(검색)과 `googleapis.com`(캘린더) 고정 주소로만 보냅니다.
 - 오류가 나도 예외 대신 `검색 실패: …` / `캘린더 반영 실패: …` 텍스트를 돌려줍니다.

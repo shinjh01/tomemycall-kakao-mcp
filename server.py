@@ -483,6 +483,24 @@ def _fit(text: str, limit: int = MEMO_MAX) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+_BUTTONS = (  # (주소에 들어 있는 글자, 버튼 이름) — 앞에서부터 처음 맞는 것
+    ("map.kakao.com/link/to", "길찾기"),
+    ("place.map.kakao.com", "가게 보기"),
+    ("map.kakao.com", "지도 보기"),
+    ("calendar.google.com", "캘린더 보기"),
+    ("v.daum.net", "기사 보기"),
+    ("counterscam112.go.kr", "신고·조회하기"),
+)
+
+
+def _button_title(link: str) -> str:
+    """카톡 버튼 이름을 주소에 맞게 고른다(카카오 버튼 이름은 14자 안)."""
+    for key, title in _BUTTONS:
+        if key in link:
+            return title
+    return "열기"
+
+
 @mcp.tool()
 def kakao_memo(text: str, link: str = "", owner_code: str = "") -> str:
     """카카오톡 '나에게 보내기'로 통화 요약을 토큰 주인의 카톡(나와의 채팅)에 기록합니다.
@@ -506,7 +524,7 @@ def kakao_memo(text: str, link: str = "", owner_code: str = "") -> str:
     tmpl: dict = {"object_type": "text", "text": body, "link": {}}
     if link.startswith(("https://", "http://")):
         tmpl["link"] = {"web_url": link, "mobile_web_url": link}
-        tmpl["button_title"] = "지도 보기" if "map.kakao.com" in link else "열기"
+        tmpl["button_title"] = _button_title(link)
     try:
         r = httpx.post(
             KAPI_MEMO_URL,

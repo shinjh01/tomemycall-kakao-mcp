@@ -63,7 +63,7 @@ def test_sends_to_fixed_hosts_with_bearer_token(post):
     assert post.calls[1]["headers"] == {"Authorization": f"Bearer {ACCESS}"}
     t = _sent(post)
     assert t["object_type"] == "text" and t["text"].startswith("📞 민수 저녁 약속")
-    assert t["link"]["web_url"].startswith("https://map.kakao.com/") and t["button_title"] == "지도 보기"
+    assert t["link"]["web_url"].startswith("https://map.kakao.com/") and t["button_title"] in ("길찾기", "지도 보기")
     assert ACCESS not in out and REFRESH not in out
 
 
@@ -133,3 +133,17 @@ def test_no_owner_code_secret_means_never_send(post, monkeypatch):
 
 def test_owner_code_with_spaces_still_matches(post):
     assert server.kakao_memo("요약", "", "  " + OWNER + "\n") == "카톡 기록: 나와의 채팅에 저장함"
+
+
+@pytest.mark.parametrize("link,title", [
+    ("https://map.kakao.com/link/to/%EC%9C%A1%EC%A7%80,37.5,126.9", "길찾기"),
+    ("http://place.map.kakao.com/931881312", "가게 보기"),
+    ("https://map.kakao.com/?q=x", "지도 보기"),
+    ("https://calendar.google.com/calendar/embed?src=abc", "캘린더 보기"),
+    ("https://v.daum.net/v/PoNUUmKptI", "기사 보기"),
+    ("https://www.counterscam112.go.kr", "신고·조회하기"),
+    ("https://example.org/x", "열기"),
+])
+def test_button_title_by_link(link, title):
+    assert server._button_title(link) == title
+    assert len(title) <= 14
