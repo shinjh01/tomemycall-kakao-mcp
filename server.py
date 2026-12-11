@@ -363,8 +363,8 @@ def _has_owner_code(owner_code: str) -> bool:
     return bool(want and got and hmac.compare_digest(want.encode(), got.encode()))
 
 
-@mcp.tool()
-def calendar_apply(
+def _calendar_apply_core(
+    backend: str,
     action: str,
     title: str = "",
     start_time: str = "",
@@ -375,22 +375,11 @@ def calendar_apply(
     booking_key: str = "",
     owner_code: str = "",
 ) -> str:
-    """통화 분석 결과의 일정을 설정된 시연 캘린더에 반영합니다.
 
-    action: "add"(새 일정 등록) | "change"(old_start_time 일정을 새 시각으로 변경) | "cancel"(old_start_time 일정 삭제) | "none"(아무것도 안 함)
-    시각은 ISO 8601 (예: "2026-12-17T14:00:00+09:00"). end_time이 비면 시작 + 1시간.
-    owner_code: 개인용 톡캘린더를 연결한 경우 입력에 있던 "기록 코드: …"가 필요합니다.
-    booking_key: 가게 예약이면 예약자 이름(예: "박OO님"). 주면 같은 시각에 예약자별로 따로 저장하고,
-      change·cancel에서 old_start_time을 모를 때 이 이름으로 캘린더(예약 장부)에서 원래 예약을 찾습니다.
-      old_start_time에 날짜만("2027-06-12") 주면 그날에서만 찾습니다. 후보가 여러 개면 지우지 않고 알려 줍니다.
-    등록 전에 같은 시간대의 다른 일정을 찾아 "⚠️ 겹치는 일정: ..."으로 함께 알려 줍니다.
-    공개 캘린더라 제목·장소·메모의 전화번호·메일 주소·계좌·주민번호·동호수는 가려서 저장합니다.
-    결과: 처리 내용과 연결된 캘린더 안내.
-    """
     action = (action or "").strip().lower()
     if action not in ("add", "change", "cancel"):
         return "캘린더: 반영할 일정 없음"
-    backend = os.environ.get("CALENDAR_BACKEND", "google").strip().lower()
+    backend = (backend or "google").strip().lower()
     if backend == "talk":
         if not _has_owner_code(owner_code):
             return "캘린더 반영 안 함: 개인용 톡캘린더는 본인 기록 코드가 필요합니다."
@@ -467,6 +456,40 @@ def calendar_apply(
     return "캘린더: " + " / ".join(msgs) + f"\n공개 캘린더: {_public_url()}"
 
 
+@mcp.tool()
+def calendar_apply(
+    action: str,
+    title: str = "",
+    start_time: str = "",
+    end_time: str = "",
+    location: str = "",
+    memo: str = "",
+    old_start_time: str = "",
+    booking_key: str = "",
+    owner_code: str = "",
+) -> str:
+    """통화 분석 결과의 일정을 설정된 시연 캘린더에 반영합니다.
+
+    action: "add"(새 일정 등록) | "change"(old_start_time 일정을 새 시각으로 변경) | "cancel"(old_start_time 일정 삭제) | "none"(아무것도 안 함)
+    시각은 ISO 8601 (예: "2026-12-17T14:00:00+09:00"). end_time이 비면 시작 + 1시간.
+    owner_code: 입력에 있던 "기록 코드: …" 값 그대로. 맞으면 공개 구글 캘린더와 함께 제작자 톡캘린더(투미 마이콜 시연 달력)에도 반영합니다. 없거나 다르면 공개 구글 캘린더에만 반영합니다.
+    booking_key: 가게 예약이면 예약자 이름(예: "박OO님"). 주면 같은 시각에 예약자별로 따로 저장하고,
+      change·cancel에서 old_start_time을 모를 때 이 이름으로 캘린더(예약 장부)에서 원래 예약을 찾습니다.
+      old_start_time에 날짜만("2027-06-12") 주면 그날에서만 찾습니다. 후보가 여러 개면 지우지 않고 알려 줍니다.
+    등록 전에 같은 시간대의 다른 일정을 찾아 "⚠️ 겹치는 일정: ..."으로 함께 알려 줍니다.
+    공개 캘린더라 제목·장소·메모의 전화번호·메일 주소·계좌·주민번호·동호수는 가려서 저장합니다.
+    결과: 처리 내용과 연결된 캘린더 안내.
+    """
+    backend = os.environ.get("CALENDAR_BACKEND", "google").strip().lower()
+    out = _calendar_apply_core(backend, action, title, start_time, end_time, location, memo, old_start_time, booking_key, owner_code)
+    # 공개 구글 캘린더를 쓰는 서버에서, 기록 코드가 맞고 톡캘린더가 설정돼 있으면 톡캘린더에도 반영
+    if (backend == "google" and (action or "").strip().lower() in ("add", "change", "cancel")
+            and os.environ.get("KAKAO_TALKCALENDAR_ID", "").strip() and _has_owner_code(owner_code)):
+        out += "\n" + _calendar_apply_core("talk", action, title, start_time, end_time, location, memo, old_start_time, booking_key, owner_code)
+    return out
+
+
+
 # ---------------------------------------------------------------- 카카오톡 나에게 보내기
 KAUTH_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
 KAPI_MEMO_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
@@ -486,7 +509,7 @@ def _kakao_user_token(purpose: str = "memo") -> str | None:
     env_name = "KAKAO_TALKCALENDAR_REFRESH_TOKEN" if calendar else "KAKAO_REFRESH_TOKEN"
     if cache["token"] and _now_ts() < cache["exp"] - 60:
         return cache["token"]
-    refresh = cache["refresh"] or os.environ.get(env_name, "").strip()
+    refresh = cache["refresh"] or os.environ.get(env_name, "").strip() or os.environ.get("KAKAO_REFRESH_TOKEN", "").strip()
     key = _key()
     if not refresh or not key:
         return None
