@@ -483,30 +483,62 @@ def _fit(text: str, limit: int = MEMO_MAX) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-_BUTTONS = (  # (주소에 들어 있는 글자, 버튼 이름) — 앞에서부터 처음 맞는 것
-    ("map.kakao.com/link/to", "길찾기"),
-    ("place.map.kakao.com", "가게 보기"),
-    ("map.kakao.com", "지도 보기"),
-    ("calendar.google.com", "캘린더 보기"),
-    ("v.daum.net", "기사 보기"),
-    ("counterscam112.go.kr", "신고·조회하기"),
+# 카카오 디벨로퍼스 → 제품 링크 관리 → 웹 도메인에 등록한 호스트만 버튼으로 붙인다.
+# (호스트, 경로 앞부분, 버튼 이름) — 앞에서부터 처음 맞는 것
+_BUTTONS = (
+    ("map.kakao.com", "/link/to", "길찾기"),
+    ("place.map.kakao.com", "", "가게 보기"),
+    ("map.kakao.com", "", "지도 보기"),
+    ("calendar.google.com", "", "캘린더 보기"),
+    ("v.daum.net", "", "기사 보기"),
+    ("www.counterscam112.go.kr", "", "신고 안내"),
+    ("search.naver.com", "", "배송 조회"),
+    ("new.smartplace.naver.com", "", "스마트플레이스"),
+    ("meet.google.com", "", "회의 입장"),
+    ("zoom.us", "", "회의 입장"),
 )
 
 
-def _button_title(link: str) -> str:
-    """카톡 버튼 이름을 주소에 맞게 고른다(카카오 버튼 이름은 14자 안)."""
-    for key, title in _BUTTONS:
-        if key in link:
+def _button_for(link: str) -> str:
+    """등록된 도메인이면 버튼 이름, 아니면 빈 값(버튼을 붙이지 않음)."""
+    try:
+        u = httpx.URL(link)
+    except Exception:
+        return ""
+    if u.scheme not in ("https", "http"):
+        return ""
+    host = (u.host or "").lower()
+    for h, path, title in _BUTTONS:
+        if host == h and u.path.startswith(path):
             return title
-    return "열기"
+    return ""
+
+
+def _button_title(link: str) -> str:  # 예전 이름(테스트 호환)
+    return _button_for(link) or "열기"
+
+
+def _post_memo(tok: str, tmpl: dict):
+    try:
+        return httpx.post(
+            KAPI_MEMO_URL,
+            headers={"Authorization": f"Bearer {tok}"},
+            data={"template_object": json.dumps(tmpl, ensure_ascii=False)},
+            timeout=TIMEOUT,
+        )
+    except httpx.HTTPError as e:
+        return f"카톡 기록 실패: 카카오 서버에 연결하지 못했습니다 ({type(e).__name__})."
 
 
 @mcp.tool()
-def kakao_memo(text: str, link: str = "", owner_code: str = "") -> str:
+def kakao_memo(text: str, link: str = "", owner_code: str = "", button: str = "") -> str:
     """카카오톡 '나에게 보내기'로 통화 요약을 토큰 주인의 카톡(나와의 채팅)에 기록합니다.
 
     text: 보낼 요약 (200자 안. 넘으면 잘라 보냄). 예: "📞 [미팅·약속] 민수 저녁 약속\n📅 12/19(토) 18:00 홍대입구역\n✅ 고깃집 찾아 보내기"
-    link: (선택) 버튼으로 붙일 주소 하나. 카카오맵 길찾기나 지도 링크. 없으면 빈 값.
+    link: (선택) 버튼으로 붙일 주소 하나. 등록된 곳만 버튼이 됩니다: 카카오맵(길찾기·장소), 공개 캘린더,
+          다음 뉴스, 피싱 신고(counterscam112.go.kr), 네이버 배송 조회(search.naver.com),
+          스마트플레이스(new.smartplace.naver.com), 회의(meet.google.com·zoom.us). 그 밖의 주소나 빈 값이면 버튼 없음.
+    button: (선택) 버튼 이름을 바꿀 때만(14자 안). 예: 가게 예약 장부 캘린더면 "예약 장부". 비우면 주소에 맞게 자동.
     owner_code: 입력에 있던 "기록 코드: …" 값 그대로. 코드가 없거나 다르면 보내지 않습니다(다른 사람 실행 결과가 주인 카톡으로 가지 않게).
     한 요청에 한 번만 부릅니다.
     """
@@ -521,19 +553,25 @@ def kakao_memo(text: str, link: str = "", owner_code: str = "") -> str:
     if not tok:
         return "카톡 기록 실패: 서버에 카카오 로그인 토큰이 설정되지 않았거나 만료되었습니다."
     link = (link or "").strip()
-    tmpl: dict = {"object_type": "text", "text": body, "link": {}}
-    if link.startswith(("https://", "http://")):
+    title = _button_for(link)
+    tmpl: dict = {"object_type": "text", "text": body}
+    if title:
+        custom = " ".join((button or "").split())[:14]
         tmpl["link"] = {"web_url": link, "mobile_web_url": link}
-        tmpl["button_title"] = _button_title(link)
-    try:
-        r = httpx.post(
-            KAPI_MEMO_URL,
-            headers={"Authorization": f"Bearer {tok}"},
-            data={"template_object": json.dumps(tmpl, ensure_ascii=False)},
-            timeout=TIMEOUT,
-        )
-    except httpx.HTTPError as e:
-        return f"카톡 기록 실패: 카카오 서버에 연결하지 못했습니다 ({type(e).__name__})."
+        tmpl["button_title"] = custom or title
+    else:
+        # 링크가 없으면 기본 도메인(카카오맵) "자세히 보기" 버튼이 생기지 않게 버튼 목록을 비운다.
+        tmpl["link"] = {}
+        tmpl["buttons"] = []
+    r = _post_memo(tok, tmpl)
+    if isinstance(r, str):
+        return r
+    if r.status_code == 400 and "buttons" in tmpl:
+        # 카카오가 빈 버튼 목록을 받지 않으면 예전 방식(기본 버튼)으로 한 번 더
+        tmpl.pop("buttons")
+        r = _post_memo(tok, tmpl)
+        if isinstance(r, str):
+            return r
     if r.status_code == 401:
         _memo_cache["token"] = ""
         return "카톡 기록 실패: 카카오 로그인 토큰이 만료되었습니다."

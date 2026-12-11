@@ -24,6 +24,7 @@ class FakePost:
         self.send_status = 200
         self.new_refresh = ""
         self.raise_error = False
+        self.send_statuses: list[int] = []
 
     def __call__(self, url, data=None, headers=None, timeout=None):
         self.calls.append({"url": url, "data": data, "headers": headers})
@@ -35,7 +36,8 @@ class FakePost:
                 body["refresh_token"] = self.new_refresh
             return httpx.Response(self.token_status, json=body)
         if url == server.KAPI_MEMO_URL:
-            return httpx.Response(self.send_status, json={"result_code": 0})
+            st = self.send_statuses.pop(0) if self.send_statuses else self.send_status
+            return httpx.Response(st, json={"result_code": 0})
         raise AssertionError(f"예상하지 못한 주소 {url}")
 
 
@@ -81,7 +83,7 @@ def test_long_text_is_cut_to_200_chars(post):
 def test_no_link_or_bad_link_gives_empty_link(post):
     memo("요약", "javascript:alert(1)")
     t = _sent(post)
-    assert t["link"] == {} and "button_title" not in t
+    assert t["link"] == {} and "button_title" not in t and t["buttons"] == []
 
 
 def test_client_secret_is_sent_when_set(post, monkeypatch):
@@ -141,9 +143,43 @@ def test_owner_code_with_spaces_still_matches(post):
     ("https://map.kakao.com/?q=x", "지도 보기"),
     ("https://calendar.google.com/calendar/embed?src=abc", "캘린더 보기"),
     ("https://v.daum.net/v/PoNUUmKptI", "기사 보기"),
-    ("https://www.counterscam112.go.kr", "신고·조회하기"),
-    ("https://example.org/x", "열기"),
+    ("https://www.counterscam112.go.kr", "신고 안내"),
+    ("https://search.naver.com/search.naver?query=%EC%9A%B4%EC%86%A1%EC%9E%A5%EC%A1%B0%ED%9A%8C", "배송 조회"),
+    ("https://new.smartplace.naver.com/", "스마트플레이스"),
+    ("https://meet.google.com/abc-defg-hij", "회의 입장"),
+    ("https://zoom.us/j/1234567890?pwd=x", "회의 입장"),
 ])
-def test_button_title_by_link(link, title):
-    assert server._button_title(link) == title
-    assert len(title) <= 14
+def test_button_by_registered_domain(post, link, title):
+    memo("요약", link)
+    t = _sent(post)
+    assert t["button_title"] == title and len(title) <= 14
+    assert t["link"] == {"web_url": link, "mobile_web_url": link}
+    assert "buttons" not in t
+
+
+@pytest.mark.parametrize("link", [
+    "https://us02web.zoom.us/j/123",          # 등록 안 된 하위 도메인
+    "https://evil.example/zoom.us",            # 경로에만 등록 도메인
+    "https://map.kakao.com.evil.example/x",    # 비슷한 가짜 호스트
+    "https://naver.me/abc",
+])
+def test_unregistered_domain_gets_no_button(post, link):
+    memo("요약", link)
+    t = _sent(post)
+    assert t["link"] == {} and "button_title" not in t and t["buttons"] == []
+
+
+def test_button_name_override(post):
+    server.kakao_memo("요약", "https://calendar.google.com/calendar/embed?src=a", OWNER, "예약 장부")
+    assert _sent(post)["button_title"] == "예약 장부"
+    server.kakao_memo("요약", "https://calendar.google.com/x", OWNER, "아주아주아주아주아주긴 버튼 이름입니다")
+    assert len(_sent(post)["button_title"]) == 14
+
+
+def test_empty_buttons_rejected_falls_back_once(post):
+    post.send_statuses = [400, 200]
+    assert memo("요약") == "카톡 기록: 나와의 채팅에 저장함"
+    sends = [c for c in post.calls if c["url"] == server.KAPI_MEMO_URL]
+    assert len(sends) == 2
+    assert "buttons" in json.loads(sends[0]["data"]["template_object"])
+    assert "buttons" not in json.loads(sends[1]["data"]["template_object"])
